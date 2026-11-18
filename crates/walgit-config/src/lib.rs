@@ -247,6 +247,10 @@ pub enum StoreBackend {
     #[default]
     Gcs,
     S3,
+    /// Alibaba Cloud OSS through its S3-compatible endpoint. This mode
+    /// emulates updates within one store instance; requires exclusive bucket
+    /// ownership, stop-before-start deployments and offline CLI writes (docs/OSS.md).
+    Oss,
     /// Tests only.
     Memory,
 }
