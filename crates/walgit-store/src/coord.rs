@@ -199,7 +199,8 @@ impl LeaseGuard {
     }
 
     /// CAS-extend `expires_at` and increment `epoch`. A `PreconditionFailed`
-    /// (someone stole the lease) returns [`CoordError::LeaseLost`].
+    /// returns [`CoordError::LeaseLost`] unless the stored lease is the one we
+    /// just wrote (our landed write answering a retry).
     pub async fn heartbeat(&mut self, ttl: Duration) -> Result<(), CoordError> {
         let now = SystemTime::now();
         self.epoch += 1;
@@ -215,7 +216,16 @@ impl LeaseGuard {
                 self.expires_at = now + ttl;
                 Ok(())
             }
-            Err(StoreError::PreconditionFailed { .. }) => Err(CoordError::LeaseLost),
+            Err(StoreError::PreconditionFailed { .. }) => {
+                match landed(self.store.as_ref(), &self.key, &lease).await? {
+                    Some(version) => {
+                        self.version = version;
+                        self.expires_at = now + ttl;
+                        Ok(())
+                    }
+                    None => Err(CoordError::LeaseLost),
+                }
+            }
             Err(e) => Err(CoordError::Store(e)),
         }
     }
@@ -296,6 +306,20 @@ impl Drop for LeaseGuard {
     }
 }
 
+/// After a lease write answered `PreconditionFailed`: did our own write land?
+/// A client library that retries a conditional PUT whose first reply was lost
+/// gets 412 from that landed write. `Some(version)` when the stored lease is
+/// exactly the one we wrote (its `acquired_at` makes it ours alone).
+async fn landed(
+    store: &dyn ObjectStore,
+    key: &str,
+    ours: &Lease,
+) -> Result<Option<Version>, CoordError> {
+    Ok(get_message::<Lease>(store, key)
+        .await?
+        .and_then(|(meta, stored)| (stored == *ours).then_some(meta.version)))
+}
+
 /// Try to acquire a lease. Returns `Ok(Some(guard))` on success, `Ok(None)` if
 /// the lease is held by someone else and not expired.
 pub async fn try_acquire(
@@ -311,20 +335,19 @@ pub async fn try_acquire(
         None => {
             let lease = make_lease(holder, purpose, now, ttl, 0);
             let encoded = lease.encode_to_vec();
-            match store.put_bytes(key, encoded, PutMode::Create).await {
-                Ok(meta) => Ok(Some(LeaseGuard::new(
-                    store,
-                    key,
-                    holder,
-                    purpose,
-                    meta.version,
-                    now,
-                    ttl,
-                    0,
-                ))),
-                Err(StoreError::PreconditionFailed { .. }) => Ok(None),
-                Err(e) => Err(CoordError::Store(e)),
-            }
+            let version = match store.put_bytes(key, encoded, PutMode::Create).await {
+                Ok(meta) => meta.version,
+                Err(StoreError::PreconditionFailed { .. }) => {
+                    match landed(store.as_ref(), key, &lease).await? {
+                        Some(version) => version,
+                        None => return Ok(None),
+                    }
+                }
+                Err(e) => return Err(CoordError::Store(e)),
+            };
+            Ok(Some(LeaseGuard::new(
+                store, key, holder, purpose, version, now, ttl, 0,
+            )))
         }
         Some((meta, existing)) => {
             let expires_at = existing
@@ -335,23 +358,22 @@ pub async fn try_acquire(
                 let epoch = existing.epoch + 1;
                 let lease = make_lease(holder, purpose, now, ttl, epoch);
                 let encoded = lease.encode_to_vec();
-                match store
+                let version = match store
                     .put_bytes(key, encoded, PutMode::Update(meta.version.clone()))
                     .await
                 {
-                    Ok(new_meta) => Ok(Some(LeaseGuard::new(
-                        store,
-                        key,
-                        holder,
-                        purpose,
-                        new_meta.version,
-                        now,
-                        ttl,
-                        epoch,
-                    ))),
-                    Err(StoreError::PreconditionFailed { .. }) => Ok(None),
-                    Err(e) => Err(CoordError::Store(e)),
-                }
+                    Ok(new_meta) => new_meta.version,
+                    Err(StoreError::PreconditionFailed { .. }) => {
+                        match landed(store.as_ref(), key, &lease).await? {
+                            Some(version) => version,
+                            None => return Ok(None),
+                        }
+                    }
+                    Err(e) => return Err(CoordError::Store(e)),
+                };
+                Ok(Some(LeaseGuard::new(
+                    store, key, holder, purpose, version, now, ttl, epoch,
+                )))
             } else {
                 Ok(None)
             }
@@ -420,6 +442,143 @@ mod tests {
 
     fn dyn_store() -> DynStore {
         MemoryStore::shared() as DynStore
+    }
+
+    /// Applies every write, then answers the next `answer_412` of them with
+    /// `PreconditionFailed`: a client library's retry of a write that landed.
+    struct LandedThen412 {
+        inner: DynStore,
+        answer_412: std::sync::atomic::AtomicUsize,
+    }
+
+    impl LandedThen412 {
+        fn new(n: usize) -> Arc<Self> {
+            Arc::new(LandedThen412 {
+                inner: dyn_store(),
+                answer_412: std::sync::atomic::AtomicUsize::new(n),
+            })
+        }
+        fn lie(&self, key: &str) -> crate::Result<()> {
+            let lie = self
+                .answer_412
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok();
+            if lie {
+                Err(StoreError::PreconditionFailed {
+                    key: key.into(),
+                    current: None,
+                })
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for LandedThen412 {
+        fn backend(&self) -> &'static str {
+            "landed-then-412"
+        }
+        async fn get(&self, key: &str, opts: crate::GetOptions) -> crate::Result<crate::GetResult> {
+            self.inner.get(key, opts).await
+        }
+        async fn head(&self, key: &str) -> crate::Result<Option<ObjectMeta>> {
+            self.inner.head(key).await
+        }
+        async fn put(
+            &self,
+            key: &str,
+            body: crate::PutBody,
+            opts: crate::PutOptions,
+        ) -> crate::Result<ObjectMeta> {
+            let meta = self.inner.put(key, body, opts).await?;
+            self.lie(key)?;
+            Ok(meta)
+        }
+        async fn delete(&self, key: &str, if_version: Option<Version>) -> crate::Result<()> {
+            self.inner.delete(key, if_version).await
+        }
+        fn list(
+            &self,
+            prefix: &str,
+            start_after: Option<&str>,
+        ) -> crate::BoxStream<'static, crate::Result<ObjectMeta>> {
+            self.inner.list(prefix, start_after)
+        }
+        async fn list_prefixes(&self, prefix: &str) -> crate::Result<Vec<String>> {
+            self.inner.list_prefixes(prefix).await
+        }
+    }
+
+    /// Acquiring (create and takeover) and heartbeating each land and answer
+    /// 412: the lease is ours, and must be reported held, not lost.
+    #[tokio::test]
+    async fn a_landed_lease_write_answered_412_is_still_ours() {
+        let key = "leases/compact.pb";
+        let ttl = Duration::from_mins(1);
+
+        let store = LandedThen412::new(1);
+        let mut guard = try_acquire(store.clone() as DynStore, key, "a", "compact", ttl)
+            .await
+            .unwrap()
+            .expect("our create landed: the lease is ours");
+        store.answer_412.store(1, Ordering::SeqCst);
+        guard.heartbeat(ttl).await.expect("our heartbeat landed");
+        let (_, held) = get_message::<Lease>(store.as_ref(), key)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((held.holder.as_str(), held.epoch), ("a", 1));
+        guard.release().await.unwrap();
+        assert!(
+            get_message::<Lease>(store.as_ref(), key)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // An expired lease taken over: the Update lands and answers 412.
+        let expired = make_lease("old", "compact", UNIX_EPOCH, ttl, 7);
+        store
+            .inner
+            .put_bytes(key, expired.encode_to_vec(), PutMode::Create)
+            .await
+            .unwrap();
+        store.answer_412.store(1, Ordering::SeqCst);
+        let guard = try_acquire(store.clone() as DynStore, key, "b", "compact", ttl)
+            .await
+            .unwrap()
+            .expect("our takeover landed");
+        assert_eq!(guard.epoch, 8);
+    }
+
+    /// A 412 from someone else's write is still a lost race.
+    #[tokio::test]
+    async fn a_lease_someone_else_holds_is_not_adopted() {
+        let key = "leases/compact.pb";
+        let ttl = Duration::from_mins(1);
+        let store = dyn_store();
+        let mut a = try_acquire(store.clone(), key, "a", "compact", ttl)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            try_acquire(store.clone(), key, "b", "compact", ttl)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // b steals it once a's has expired; a's heartbeat must see it lost.
+        let stolen = make_lease("b", "compact", SystemTime::now(), ttl, 99);
+        let (meta, _) = get_message::<Lease>(store.as_ref(), key)
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .put_bytes(key, stolen.encode_to_vec(), PutMode::Update(meta.version))
+            .await
+            .unwrap();
+        assert!(matches!(a.heartbeat(ttl).await, Err(CoordError::LeaseLost)));
     }
 
     #[tokio::test]
