@@ -6,10 +6,10 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 JAR="$ROOT/target/tla2tools.jar"
 VERSION="v1.8.0"
 # v1.8.0 is a rolling upstream asset, not an immutable release. This pin
-# identifies 867aefb69ffc2452031292587b389d1fc3eb43ff (2026-09-12). A mismatch fails closed: inspect
+# identifies 40a7882d69f4d99c29b431d53345417a17812625 (2026-11-28). A mismatch fails closed: inspect
 # MANIFEST.MF, upstream commit history and the release asset digest before
 # changing it. Never accept an unverified replacement automatically.
-SHA256="db131ddb48e7004d823bef4493df7b35694babe37505b9d9fa5685e7a331f1f1"
+SHA256="df7cef5d37bcca879817424c001696e07fd094d68a72690449af3045fd972469"
 URL="https://github.com/tlaplus/tlaplus/releases/download/$VERSION/tla2tools.jar"
 
 command -v java >/dev/null || { echo "TLA+: Java 11+ is required" >&2; exit 2; }
