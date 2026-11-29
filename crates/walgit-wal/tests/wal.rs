@@ -2510,23 +2510,26 @@ async fn test_first_state_time_uses_the_checkpoint_when_early_entries_are_untime
         cp.as_of = None;
         cp.created_at = Some(walgit_proto::time::from_system(t("2026-08-02T00:00:00Z")));
     }
-    store
-        .put_bytes(&mkey, m.encode_to_vec(), walgit_store::PutMode::Overwrite)
-        .await
+    let seg = m
+        .log_segments
+        .iter_mut()
+        .find(|s| s.first_seq == 2)
         .unwrap();
-    let seg = m.log_segments.iter().find(|s| s.first_seq == 2).unwrap();
     let lkey = format!("{}{}", id.store_prefix(), seg.key);
     let (_, bytes) = store.get_bytes(&lkey).await.unwrap().unwrap();
     let (mut entries, _) = walgit_proto::frame::decode_entries(&bytes).unwrap();
     for e in &mut entries {
         e.created_at = None;
     }
+    let legacy = walgit_proto::frame::encode_entries(entries.iter());
+    // The writer of that era recorded the size of the bytes it wrote.
+    seg.size = legacy.len() as u64;
     store
-        .put_bytes(
-            &lkey,
-            walgit_proto::frame::encode_entries(entries.iter()),
-            walgit_store::PutMode::Overwrite,
-        )
+        .put_bytes(&lkey, legacy, walgit_store::PutMode::Overwrite)
+        .await
+        .unwrap();
+    store
+        .put_bytes(&mkey, m.encode_to_vec(), walgit_store::PutMode::Overwrite)
         .await
         .unwrap();
 
@@ -2987,4 +2990,85 @@ async fn readiness_carries_only_proven_inventory_and_rechecks_revision_only_rest
         reopened.packs_ready(),
         "reconciliation must settle at the held revision"
     );
+}
+
+/// A committed segment was deleted and another writer, still on a stale basis,
+/// re-created its key with an entry that never committed. A cold replay must
+/// refuse the object rather than apply (and a checkpoint then fold) that entry:
+/// it is not the size the manifest committed.
+#[tokio::test]
+async fn replay_refuses_a_segment_that_is_not_the_committed_size() {
+    let cache = tempfile::tempdir().unwrap();
+    let store = MemoryStore::shared();
+    let registry = Registry::new(store.clone(), Arc::new(make_config(cache.path(), 0)));
+    let id = repo_id("test", "phantom");
+    let handle = registry.create(&id, ObjectFormat::Sha1).await.unwrap();
+
+    let work = WorkRepo::new();
+    let c1 = work.commit("real", "data");
+    let ingested = ingest_pack_data(&handle, work.create_pack()).await.unwrap();
+    let result = handle
+        .publish_push(
+            Some(ingested),
+            make_txn(vec![("refs/heads/main", "", &c1)]),
+            HashMap::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.seq, 1);
+
+    let stale = walgit_proto::v1::LogEntry {
+        seq: 1,
+        kind: EntryKind::Push as i32,
+        pack: None,
+        txn: Some(make_txn(vec![(
+            "refs/heads/phantom",
+            "",
+            "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+        )])),
+        supersedes: vec![],
+        checkpoint: None,
+        created_at: Some(walgit_proto::time::now()),
+        writer: "stale_writer".to_string(),
+        meta: HashMap::new(),
+        settings: None,
+    };
+    let key = walgit_proto::keys::log_segment_key(1);
+    handle.store().delete(&key, None).await.unwrap();
+    handle
+        .store()
+        .put(
+            &key,
+            walgit_proto::frame::encode_entries(std::iter::once(&stale)).into(),
+            walgit_store::PutMode::Create.into(),
+        )
+        .await
+        .unwrap();
+
+    let cold = tempfile::tempdir().unwrap();
+    let registry2 = Registry::new(store.clone(), Arc::new(make_config(cold.path(), 0)));
+    let synced = match registry2.open(&id).await {
+        Ok(h) => {
+            let r = h.sync().await.map(drop);
+            r.map(|()| h)
+        }
+        Err(e) => Err(e),
+    };
+    match synced {
+        Err(walgit_wal::WalError::Corrupt(msg)) => {
+            assert!(msg.contains("log/0000000000000001.pb"), "{msg}");
+        }
+        Err(e) => panic!("expected Corrupt, got {e}"),
+        Ok(h) => {
+            let refs = h.local().refs().unwrap();
+            panic!(
+                "replayed an uncommitted entry: {:?}",
+                refs.refs.iter().map(|r| &r.name).collect::<Vec<_>>()
+            );
+        }
+    }
+    assert!(matches!(
+        handle.read_log(1, None).await,
+        Err(walgit_wal::WalError::Corrupt(_))
+    ));
 }
