@@ -18,9 +18,13 @@ Invariants:
    milliseconds to receive-pack; it adds lag, which is a metric.
 2. No no-op events. `old == new` (and `0→0`) emits nothing.
 3. No lost events: the cursor advances only after the webhook answered 2xx. Duplicates are possible
-   (at-least-once) and carry a deterministic dedup key. What *can* happen is a **gap when the bridge lags behind
-   log retention** (entries folded into a checkpoint before they were read): counted (`events_bridge_gap_total`)
-   and warned, never silently repaired — consumers backfill from the WAL.
+   (at-least-once) and carry a deterministic dedup key. A range the webhook refuses is copied to an outbox object
+   (`events/outbox/<first>-<last>.pb`, the log's own frames) before the catch-up fails, so a checkpoint that
+   folds it while the webhook is down loses nothing: the next catch-up delivers the outbox first, in seq order,
+   with each entry's pusher. What *can* still happen is a **gap when the bridge itself has not read the entries
+   before log retention folds them** (the events host down longer than a checkpoint interval, or an outbox
+   object deleted): counted (`events_bridge_gap_total`) and warned, never silently repaired — consumers backfill
+   from the WAL.
 4. One producer, one instance.
 
 Only `ref` events exist. Not events: push denials and auth failures (metrics + logs), LFS, compaction/checkpoints
@@ -85,9 +89,10 @@ writers (any host, broker, CLI, import) ── manifest.pb CAS ──► bucket 
                                                                                → webhook → CAS cursor → log line
 ```
 
-`catch_up(repo)` = read `repos/<o>/<r>/events/cursor.json` → fresh manifest → log entries `(cursor, head_seq]` →
-`ref` events → webhook → CAS the cursor to `head_seq`. A webhook error leaves the cursor; the next wake-up replays
-the same range. A cold cursor starts at the oldest readable seq (`min_seq − 1`: everything still in the manifest's
+`catch_up(repo)` = read `repos/<o>/<r>/events/cursor.json` → fresh manifest → log entries after the newest seq
+already read → `ref` events → webhook (outbox ranges first) → CAS the cursor to the last delivered seq. A webhook
+error leaves `published_seq` where it was, writes the unread range to an outbox object and lists it in the
+cursor's `outbox`; the next wake-up delivers the listed ranges before anything newer, then deletes them. A cold cursor starts at the oldest readable seq (`min_seq − 1`: everything still in the manifest's
 log window is published once; pre-seed the cursor to skip history). Every published event is also one structured
 log line (`event_type="ref"`). Metrics: `events_published_total{sink}`, `events_bridge_lag_entries{repo}`,
 `events_bridge_gap_total{repo}`, `events_bridge_sweep_found_total`; alert on lag growth, any gap, any sweep-found.

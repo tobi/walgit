@@ -486,6 +486,13 @@ full cold-read/resource acceptance gates listed in `docs/spec/README.md`.
   current tip must appear in the resulting live inventory before the log claim/CAS. Raw producer admission
   and candidate external-boundary proof remain separate obligations; local loose objects and retired
   download membership cannot justify retirement. See the cost and remaining-evidence rows in the linked docs.
+- **D50 (2026-11-29): The events bridge keeps what the webhook refused.** A catch-up whose delivery fails copies
+  the range it read to `events/outbox/<first>-<last>.pb` (log frames, Create-only) and lists it in
+  `events/cursor.json` before returning the error; the next catch-up delivers listed ranges in seq order before
+  newer entries and deletes each once the cursor no longer lists it. A webhook outage longer than a checkpoint
+  interval therefore loses no event and no pusher. Checkpoints are not held back for the bridge, and folded log
+  keys are not probed (a burned orphan shares the key space). A gap remains only when the bridge never read the
+  range before it was folded. Failure-path cost only (`docs/ROUNDTRIPS.md`).
 
 ## 5. Working rules
 
