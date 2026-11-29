@@ -6,7 +6,9 @@
 //! convert to `ref` events; deliver to every sink; CAS the cursor to
 //! `head_seq`. A sink failure leaves the cursor where it was, so the next
 //! wake-up retries the same range — at-least-once, never a gap, and
-//! `head_seq - cursor` is the lag. An event is published iff its entry is
+//! `head_seq - cursor` is the lag. A refused range is first copied to an
+//! outbox object (`events/outbox/`), so a checkpoint folding it meanwhile
+//! loses nothing. An event is published iff its entry is
 //! durable; nothing on the push path knows events exist.
 //!
 //! Wake-ups, both idempotent (they only ever call `catch_up`):
@@ -26,16 +28,34 @@ use std::sync::Arc;
 use anyhow::Context;
 use chrono::Utc;
 use walgit_git::RepoId;
-use walgit_store::{ObjectStoreExt, PutMode, StoreError};
+use walgit_store::{ObjectStore, ObjectStoreExt, PutMode, StoreError};
 
 use crate::events::{self, RefEvent, Sink};
 
 const CURSOR_KEY: &str = "events/cursor.json";
+const OUTBOX_DIR: &str = "events/outbox/";
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct Cursor {
     published_seq: u64,
     updated_at: String,
+    /// Read but not yet delivered, oldest first: `(published_seq, last_seq]`
+    /// in contiguous ranges, each copied to its own outbox object.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    outbox: Vec<Outbox>,
+}
+
+/// Log entries `[first_seq, last_seq]` copied out of the WAL, in the log's
+/// own frame format, before a checkpoint could fold them away.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct Outbox {
+    key: String,
+    first_seq: u64,
+    last_seq: u64,
+}
+
+fn outbox_key(first_seq: u64, last_seq: u64) -> String {
+    format!("{OUTBOX_DIR}{first_seq:016x}-{last_seq:016x}.pb")
 }
 
 /// What one `catch_up` did.
@@ -94,6 +114,11 @@ impl Bridge {
     }
 
     /// Publish everything committed after the cursor, then advance it.
+    ///
+    /// Entries are read while they are still in the manifest's log window. If
+    /// a sink refuses them, they are copied to an outbox object before this
+    /// returns the error, so a checkpoint that folds them meanwhile loses
+    /// nothing: the next catch-up delivers the outbox first, in seq order.
     pub async fn catch_up(&self, id: &RepoId) -> anyhow::Result<CatchUp> {
         let _serial = self.serial.lock().await;
         let handle = self.registry.open(id).await?;
@@ -110,25 +135,29 @@ impl Bridge {
         let readable_from = manifest.min_seq.saturating_sub(1);
         let store = handle.store();
 
-        let (cursor, version) = match store.get_bytes(CURSOR_KEY).await? {
+        let (mut cursor, version) = match store.get_bytes(CURSOR_KEY).await? {
             Some((meta, bytes)) => {
                 let c: Cursor = serde_json::from_slice(&bytes).context("events/cursor.json")?;
-                (Some(c.published_seq), Some(meta.version))
+                (Some(c), Some(meta.version))
             }
             None => (None, None),
         };
-        let mut from = cursor.unwrap_or(readable_from);
+        let published = cursor.as_ref().map(|c| c.published_seq);
+        let mut outbox = cursor.take().map(|c| c.outbox).unwrap_or_default();
+        let from = published.unwrap_or(readable_from);
+        // The newest seq already read: delivered, or copied to the outbox.
+        let mut read_to = outbox.last().map_or(from, |o| o.last_seq);
         let mut gap = None;
-        if from < readable_from {
-            gap = Some([from + 1, readable_from]);
+        if read_to < readable_from {
+            gap = Some([read_to + 1, readable_from]);
             metrics::counter!("events_bridge_gap_total", "repo" => id.to_string())
-                .increment(readable_from - from);
-            tracing::warn!(repo = %id, first = from + 1, last = readable_from,
-                "events bridge: entries folded into a checkpoint before they were published; consumers backfill from the WAL");
-            from = readable_from;
+                .increment(readable_from - read_to);
+            tracing::warn!(repo = %id, first = read_to + 1, last = readable_from,
+                "events bridge: entries folded into a checkpoint before they were read; consumers backfill from the WAL");
+            read_to = readable_from;
         }
         metrics::gauge!("events_bridge_lag_entries", "repo" => id.to_string())
-            .set((head - from) as f64);
+            .set(head.saturating_sub(from) as f64);
         let mut report = CatchUp {
             repo: id.to_string(),
             from_seq: from,
@@ -137,27 +166,93 @@ impl Bridge {
             gap,
         };
 
-        if head > from {
-            let entries = handle.read_log(from + 1, Some(head)).await?;
+        let fresh = if head > read_to {
+            handle.read_log(read_to + 1, Some(head)).await?
+        } else {
+            Vec::new()
+        };
+
+        let mut delivered = from;
+        let mut failure = None;
+        let mut retired = Vec::new();
+        while let Some(pending) = outbox.first().cloned() {
+            let entries = if let Some((_, bytes)) = store.get_bytes(&pending.key).await? {
+                walgit_proto::frame::decode_entries(&bytes)
+                    .with_context(|| pending.key.clone())?
+                    .0
+            } else {
+                metrics::counter!("events_bridge_gap_total", "repo" => id.to_string())
+                    .increment(pending.last_seq - pending.first_seq + 1);
+                tracing::warn!(repo = %id, key = %pending.key,
+                    "events bridge: outbox object is gone; its entries are a gap");
+                report.gap = Some([pending.first_seq, pending.last_seq]);
+                Vec::new()
+            };
             let mut batch = Vec::new();
             events::refs_from_entries(id, &entries, &mut batch);
-            // A failing sink returns here: cursor untouched, retried on the
-            // next wake-up.
-            self.publish(&batch).await?;
-            report.emitted = batch.len();
+            if let Err(e) = self.publish(&batch).await {
+                failure = Some(e);
+                break;
+            }
+            report.emitted += batch.len();
+            delivered = pending.last_seq;
+            retired.push(outbox.remove(0).key);
+        }
+        if failure.is_none() && !fresh.is_empty() {
+            let mut batch = Vec::new();
+            events::refs_from_entries(id, &fresh, &mut batch);
+            match self.publish(&batch).await {
+                Ok(()) => {
+                    report.emitted += batch.len();
+                    delivered = head;
+                }
+                Err(e) => failure = Some(e),
+            }
+        } else if failure.is_none() {
+            delivered = delivered.max(read_to);
+        }
+        if failure.is_some() && !fresh.is_empty() {
+            let first_seq = read_to + 1;
+            let key = outbox_key(first_seq, head);
+            match store
+                .put_bytes(
+                    &key,
+                    walgit_proto::frame::encode_entries(&fresh),
+                    PutMode::Create,
+                )
+                .await
+            {
+                // Log entries are immutable: an object already at this key
+                // holds the same range.
+                Ok(_) | Err(StoreError::PreconditionFailed { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+            outbox.push(Outbox {
+                key,
+                first_seq,
+                last_seq: head,
+            });
         }
 
-        if cursor != Some(head) {
+        let outbox_changed = !retired.is_empty() || (failure.is_some() && !fresh.is_empty());
+        if published != Some(delivered) || outbox_changed {
             let body = serde_json::to_vec(&Cursor {
-                published_seq: head,
+                published_seq: delivered,
                 updated_at: Utc::now().to_rfc3339(),
+                outbox: outbox.clone(),
             })?;
             let mode = match version {
                 Some(v) => PutMode::Update(v),
                 None => PutMode::Create,
             };
             match store.put_bytes(CURSOR_KEY, body, mode).await {
-                Ok(_) => {}
+                Ok(_) => {
+                    // No cursor lists them any more; a failed delete leaves a
+                    // harmless orphan.
+                    for key in &retired {
+                        let _ = store.delete(key, None).await;
+                    }
+                }
                 // Another bridge instance advanced it: our emission was a
                 // duplicate (dedup key), theirs stands.
                 Err(StoreError::PreconditionFailed { .. }) => {
@@ -165,6 +260,9 @@ impl Bridge {
                 }
                 Err(e) => return Err(e.into()),
             }
+        }
+        if let Some(e) = failure {
+            return Err(e);
         }
         metrics::gauge!("events_bridge_lag_entries", "repo" => id.to_string()).set(0.0);
         if report.emitted > 0 {

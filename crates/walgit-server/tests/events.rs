@@ -246,8 +246,23 @@ async fn bridge_sink_failure_keeps_the_cursor() -> TestResult {
     assert!(err.to_string().contains("webhook sink"), "{err:#}");
     assert_eq!(
         cursor_seq(&server, "t", "r").await,
-        None,
-        "cursor must not advance"
+        Some(0),
+        "nothing is published while the sink is down"
+    );
+    let outbox = {
+        use walgit_store::ObjectStoreExt;
+        let h = server.state.registry.open(&id).await?;
+        let (_, bytes) = h.store().get_bytes("events/cursor.json").await?.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes)?;
+        v["outbox"].clone()
+    };
+    assert_eq!(
+        (
+            outbox[0]["first_seq"].as_u64(),
+            outbox[0]["last_seq"].as_u64()
+        ),
+        (Some(1), Some(1)),
+        "the undelivered entry is kept in the outbox: {outbox}"
     );
 
     let resp = reqwest::Client::new()
@@ -259,5 +274,127 @@ async fn bridge_sink_failure_keeps_the_cursor() -> TestResult {
         .send()
         .await?;
     assert_eq!(resp.status(), 503, "non-2xx so Pub/Sub redelivers");
+    Ok(())
+}
+
+/// A webhook that answers 503 while `up` is false and records what it accepts.
+async fn flaky_webhook(up: Arc<std::sync::atomic::AtomicBool>) -> (String, Captured) {
+    let captured: Captured = Arc::default();
+    let app = axum::Router::new().route(
+        "/events",
+        axum::routing::post({
+            let captured = captured.clone();
+            move |axum::Json(batch): axum::Json<Vec<serde_json::Value>>| {
+                let captured = captured.clone();
+                let up = up.clone();
+                async move {
+                    if !up.load(std::sync::atomic::Ordering::SeqCst) {
+                        return axum::http::StatusCode::SERVICE_UNAVAILABLE;
+                    }
+                    captured.lock().unwrap().extend(batch);
+                    axum::http::StatusCode::OK
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.ok();
+    });
+    (format!("http://{addr}/events"), captured)
+}
+
+/// The webhook is down while a checkpoint folds what the bridge has not
+/// delivered yet. The bridge read those entries while they were still in the
+/// log window, so it delivers every one of them, with its pusher and in seq
+/// order, once the webhook recovers: no gap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn entries_a_checkpoint_folds_while_the_webhook_is_down_are_delivered() -> TestResult {
+    use walgit_store::ObjectStoreExt;
+    let up = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (url, captured) = flaky_webhook(up.clone()).await;
+    let server = Server::start_with_tweak(bridge_cfg(&url, Duration::ZERO)).await?;
+    let bridge = server.state.bridge.clone().expect("bridge enabled");
+    server.put_repo("t", "r").await?;
+    let id = walgit_git::RepoId::new("t", "r")?;
+
+    let src = TestRepo::synthetic(1, 1)?;
+    git_in(&src, &["commit", "--allow-empty", "-m", "a"])?;
+    git_in(&src, &["branch", "-M", "main"])?;
+    git_in(
+        &src,
+        &["remote", "add", "origin", &server.repo_url("t", "r")],
+    )?;
+    git_in(&src, &["push", "-u", "origin", "main"])?;
+    bridge.catch_up(&id).await?;
+    wait_for(&captured, 1).await;
+
+    up.store(false, std::sync::atomic::Ordering::SeqCst);
+    git_in(&src, &["commit", "--allow-empty", "-m", "b"])?;
+    git_in(&src, &["push"])?;
+    // The sweep runs while the webhook is down...
+    bridge.catch_up(&id).await.expect_err("webhook down");
+    git_in(&src, &["commit", "--allow-empty", "-m", "c"])?;
+    git_in(&src, &["push", "origin", "main", "main:refs/heads/side"])?;
+    bridge.catch_up(&id).await.expect_err("webhook down");
+    // ...and the maintainer folds seq 2 and 3 before it recovers.
+    let cp = server
+        .state
+        .registry
+        .open(&id)
+        .await?
+        .write_checkpoint()
+        .await?;
+    assert_eq!(cp.seq, 3);
+    git_in(&src, &["commit", "--allow-empty", "-m", "d"])?;
+    git_in(&src, &["push"])?;
+
+    up.store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = bridge.catch_up(&id).await?;
+    assert_eq!(r.gap, None, "nothing the bridge had read may be skipped");
+    let got = wait_for(&captured, 5).await;
+    let seen: Vec<(String, String)> = got
+        .iter()
+        .map(|e| {
+            (
+                e["_walgit"]["seq"].as_str().unwrap().to_owned(),
+                e["ref_name"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("1", "refs/heads/main"),
+            ("2", "refs/heads/main"),
+            ("3", "refs/heads/main"),
+            ("3", "refs/heads/side"),
+            ("4", "refs/heads/main"),
+        ]
+        .map(|(s, r)| (s.to_owned(), r.to_owned())),
+    );
+    assert!(
+        got.iter().all(|e| e["pusher"] == "anon"),
+        "the pusher travels with a delivered-late event"
+    );
+    assert_eq!(cursor_seq(&server, "t", "r").await, Some(4));
+
+    // Delivered once: a further catch-up publishes nothing.
+    let r = bridge.catch_up(&id).await?;
+    assert_eq!(r.emitted, 0);
+    assert_eq!(captured.lock().unwrap().len(), 5);
+
+    // The cursor lists no outbox any more, and the objects it listed are gone.
+    let h = server.state.registry.open(&id).await?;
+    let (_, bytes) = h.store().get_bytes("events/cursor.json").await?.unwrap();
+    let cursor: serde_json::Value = serde_json::from_slice(&bytes)?;
+    assert!(cursor.get("outbox").is_none(), "{cursor}");
+    for key in [
+        "events/outbox/0000000000000002-0000000000000002.pb",
+        "events/outbox/0000000000000003-0000000000000003.pb",
+    ] {
+        assert!(h.store().get_bytes(key).await?.is_none(), "{key} remains");
+    }
     Ok(())
 }
