@@ -112,11 +112,14 @@ MCTrim models a reader-safe collector, and neither proves an unimplemented colle
 ## Tool provenance
 
 The checksum-pinned jar is upstream TLA+ `v1.8.0`, revision
-`867aefb69ffc2452031292587b389d1fc3eb43ff`, built 2026-09-12. Its SHA-256 is
-`db131ddb48e7004d823bef4493df7b35694babe37505b9d9fa5685e7a331f1f1`; the downloaded bytes match the
-[release asset digest](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0) and jar manifest. This tag is
-rolling. A changed asset must fail checksum verification until provenance is reviewed and checks rerun.
-The [source range](https://github.com/tlaplus/tlaplus/compare/b123b22...867aefb) includes parser/diagnostic
-changes and empty-set equality, enumeration and fingerprint corrections; it is not a semantics-neutral
-update. Historical state counts are not reused as new evidence. The runner does not substitute another
+`40a7882d69f4d99c29b431d53345417a17812625`, built 2026-11-28. Its SHA-256 is
+`df7cef5d37bcca879817424c001696e07fd094d68a72690449af3045fd972469`; the revision is the jar manifest's
+`X-Git-Revision`. This tag is rolling: the previous pin (`867aefb`, 2026-09-12, SHA-256 `db131ddb…`) is no
+longer published, which is what broke `just spec`. A changed asset must fail checksum verification until
+provenance is reviewed and checks rerun. The [source range](https://github.com/tlaplus/tlaplus/compare/867aefb...40a7882)
+(161 commits) includes liveness fixes (missed violations during SCC scans and in simulation without a
+tableau), multi-worker fixes for lazy values and `TLCSet`/`TLCGet`, `SUBSET`/`UNION`/`DOMAIN` precedence and
+stricter config and parser rejections; it is not a semantics-neutral update. The whole `fast` matrix was
+rerun on this jar (166 cases, every required pass, mutation and witness verdict as expected) before the pin
+moved. Historical state counts are not reused as new evidence. The runner does not substitute another
 checker, especially one without equivalent result, liveness and input semantics.
